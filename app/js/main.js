@@ -3,13 +3,14 @@ import { settings, puzzles, resetAll, profile as profileStore } from './store.js
 import { THEMES, isThemeUnlocked, achievementById } from './progress.js';
 import { setSoundEnabled, playSound } from './sound.js';
 import { h, append, icon, openSheet, segmented, switchEl, confirmSheet, getEngine, toast, applyTheme } from './ui.js';
-import { PIECE_SKINS, pieceSkinUrl } from './piece-skins.js';
+import { mountDesktopLayout } from './desktop-layout.js';
 import { mountPlay } from './screens/play.js';
 import { mountOnline } from './screens/online.js';
 import { mountAnalysis } from './screens/analysis.js';
 import { mountPuzzles } from './screens/puzzles.js';
 import { mountGames } from './screens/games.js';
 import { mountProfile } from './screens/profile.js';
+import { PIECE_SKINS, normalizePieceSkin, pieceSkinUrl } from './piece-skins.js';
 
 const TABS = [
   ['play', 'Игра', mountPlay],
@@ -27,6 +28,7 @@ document.body.append(gameNavigation);
 const ratingBtn = h('button', { class: 'rating-badge', 'aria-label': 'Ваш рейтинг', onclick: () => go('profile') });
 let current = null;
 let currentTab = null;
+let desktopLayout = null;
 
 function applySettings() {
   const s = settings.get();
@@ -34,6 +36,8 @@ function applySettings() {
   const theme = THEMES.find((t) => t.id === s.theme);
   // Стиль мог стать недоступен (например, после сброса наград) — вернуть зелёный.
   if (!theme || !isThemeUnlocked(p, theme)) settings.set({ theme: 'green' });
+  const pieceSkin = normalizePieceSkin(s.pieceSkin);
+  if (pieceSkin !== s.pieceSkin) settings.set({ pieceSkin });
   applyTheme(settings.get().theme);
   setSoundEnabled(s.sound);
 }
@@ -57,6 +61,7 @@ function renderTabs() {
 
 export function go(tab, params = {}) {
   const entry = TABS.find((t) => t[0] === tab) || TABS[0];
+  desktopLayout?.destroy(); desktopLayout = null;
   if (current) current.destroy();
   currentTab = entry[0];
   view.dataset.screen = currentTab;
@@ -67,6 +72,7 @@ export function go(tab, params = {}) {
   current = entry[2](view, { go, params });
   if (location.hash !== '#' + currentTab) history.replaceState(null, '', '#' + currentTab);
   renderTabs();
+  desktopLayout = mountDesktopLayout(view);
 }
 
 function settingsSheet() {
@@ -109,7 +115,7 @@ function settingsSheet() {
         h('small', {}, skin.license)));
       }
     };
-    drawPieces(PIECE_SKINS.some((x) => x.id === s.pieceSkin) ? s.pieceSkin : 'classic');
+    drawPieces(normalizePieceSkin(s.pieceSkin));
     append(sheet,
       h('h2', {}, 'Настройки'),
       h('div', {}, h('div', { class: 'label' }, 'Запись ходов'), segmented([['en', 'Nf3 (англ.)'], ['ru', 'Кf3 (рус.)']], s.notation, (v) => { settings.set({ notation: v }); current?.refresh?.(); })),
@@ -119,9 +125,8 @@ function settingsSheet() {
         h('div', { class: 'muted small', style: { marginTop: '6px' } }, 'Авто: в пуле мгновенно, в блице быстро, в рапиде и без часов — плавно.')),
       h('div', {}, h('div', { class: 'label' }, 'Доска · новые стили открываются наградами'), sw),
       h('div', {},
-        h('div', { class: 'label' }, 'Фигуры · только свободно лицензированные наборы'),
-        pieceGrid,
-        h('div', { class: 'muted small', style: { marginTop: '7px' } }, 'Авторы и лицензии: THIRD_PARTY_NOTICES.md')),
+        h('div', { class: 'label' }, 'Фигуры · свободные лицензии'),
+        pieceGrid),
       h('div', { class: 'toggle-row' }, h('span', {}, 'Звуки'), switchEl(s.sound, (v) => { settings.set({ sound: v }); applySettings(); if (v) playSound('move'); })),
       h('div', { class: 'toggle-row' }, h('span', {}, 'Координаты на доске'), switchEl(s.coords, (v) => { settings.set({ coords: v }); current?.refresh?.(); })),
       h('button', {
@@ -137,7 +142,7 @@ function settingsSheet() {
       }, 'Удалить все данные'),
       h('div', { class: 'about' },
         'Движок: Stockfish 18 (stockfish.js, GPL-3.0) — работает прямо на телефоне, без сервера. ',
-        'Фигуры: 17 свободно лицензированных наборов; авторы и лицензии — THIRD_PARTY_NOTICES.md. Значки ходов нарисованы для этого приложения. Код приложения: GPL-3.0. ',
+        'Фигуры: Cburnett + 16 свободно лицензированных наборов; авторы и лицензии указаны в THIRD_PARTY_ASSETS.md. Значки ходов нарисованы для этого приложения. Код приложения: GPL-3.0. ',
         'Партии, рейтинг и заметки хранятся только на этом устройстве.'),
       h('button', { class: 'btn btn-block', onclick: close }, 'Готово'),
     );
