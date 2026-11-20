@@ -10,7 +10,7 @@ import { mountAnalysis } from './screens/analysis.js';
 import { mountPuzzles } from './screens/puzzles.js';
 import { mountGames } from './screens/games.js';
 import { mountProfile } from './screens/profile.js';
-import { PIECE_SKINS, normalizePieceSkin } from './piece-skins.js';
+import { PIECE_SKINS, normalizePieceSkin, pieceSkinUrl } from './piece-skins.js';
 
 const TABS = [
   ['play', 'Игра', mountPlay],
@@ -95,6 +95,27 @@ function settingsSheet() {
       }
     };
     drawSw(s.theme);
+    const pieceGrid = h('div', { class: 'piece-skin-grid' });
+    const drawPieces = (selected) => {
+      pieceGrid.innerHTML = '';
+      for (const skin of PIECE_SKINS) {
+        pieceGrid.append(h('button', {
+          class: 'piece-skin-card' + (selected === skin.id ? ' on' : ''),
+          'aria-label': `Фигуры «${skin.name}», лицензия ${skin.license}`,
+          onclick: () => {
+            settings.set({ pieceSkin: skin.id });
+            drawPieces(skin.id);
+            current?.refresh?.();
+          },
+        },
+        h('span', { class: 'piece-skin-preview' },
+          h('img', { src: pieceSkinUrl(skin.id, 'wN'), alt: '' }),
+          h('img', { src: pieceSkinUrl(skin.id, 'bK'), alt: '' })),
+        h('span', { class: 'piece-skin-name' }, skin.name),
+        h('small', {}, skin.license)));
+      }
+    };
+    drawPieces(normalizePieceSkin(s.pieceSkin));
     append(sheet,
       h('h2', {}, 'Настройки'),
       h('div', {}, h('div', { class: 'label' }, 'Запись ходов'), segmented([['en', 'Nf3 (англ.)'], ['ru', 'Кf3 (рус.)']], s.notation, (v) => { settings.set({ notation: v }); current?.refresh?.(); })),
@@ -105,8 +126,7 @@ function settingsSheet() {
       h('div', {}, h('div', { class: 'label' }, 'Доска · новые стили открываются наградами'), sw),
       h('div', {},
         h('div', { class: 'label' }, 'Фигуры · свободные лицензии'),
-        segmented(PIECE_SKINS.slice(0, 4).map((x) => [x.id, x.name]), PIECE_SKINS.slice(0, 4).some((x) => x.id === normalizePieceSkin(s.pieceSkin)) ? normalizePieceSkin(s.pieceSkin) : '', v => { settings.set({ pieceSkin: v }); current?.refresh?.(); close(); settingsSheet(); }),
-        segmented(PIECE_SKINS.slice(4).map((x) => [x.id, x.name]), PIECE_SKINS.slice(4).some((x) => x.id === normalizePieceSkin(s.pieceSkin)) ? normalizePieceSkin(s.pieceSkin) : '', v => { settings.set({ pieceSkin: v }); current?.refresh?.(); close(); settingsSheet(); })),
+        pieceGrid),
       h('div', { class: 'toggle-row' }, h('span', {}, 'Звуки'), switchEl(s.sound, (v) => { settings.set({ sound: v }); applySettings(); if (v) playSound('move'); })),
       h('div', { class: 'toggle-row' }, h('span', {}, 'Координаты на доске'), switchEl(s.coords, (v) => { settings.set({ coords: v }); current?.refresh?.(); })),
       h('button', {
@@ -122,7 +142,7 @@ function settingsSheet() {
       }, 'Удалить все данные'),
       h('div', { class: 'about' },
         'Движок: Stockfish 18 (stockfish.js, GPL-3.0) — работает прямо на телефоне, без сервера. ',
-        'Фигуры: cburnett + 7 свободно лицензированных наборов; авторы и лицензии указаны в THIRD_PARTY_ASSETS.md. Значки ходов нарисованы для этого приложения. Код приложения: GPL-3.0. ',
+        'Фигуры: Cburnett + 16 свободно лицензированных наборов; авторы и лицензии указаны в THIRD_PARTY_ASSETS.md. Значки ходов нарисованы для этого приложения. Код приложения: GPL-3.0. ',
         'Партии, рейтинг и заметки хранятся только на этом устройстве.'),
       h('button', { class: 'btn btn-block', onclick: close }, 'Готово'),
     );

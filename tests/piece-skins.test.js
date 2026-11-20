@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { PIECE_SKINS, normalizePieceSkin, pieceFolder } from '../app/js/piece-skins.js';
 
-const expected = ['classic', 'chessnut', 'merida', 'rhosgfx', 'fantasy', 'spatial', 'celtic', 'kiwen-suwi'];
+const expected = ['classic', 'mono', 'chessnut', 'letter', 'pirouetti', 'merida', 'shapes', 'pixel', 'rhosgfx', 'fantasy', 'spatial', 'celtic', 'kiwen-suwi', 'mpchess', 'firi', 'governor', 'kosal'];
 const pieces = ['K', 'Q', 'R', 'B', 'N', 'P'];
 
-test('piece skin registry exposes classic plus seven licensed sets', () => {
+test('piece skin registry exposes classic plus sixteen licensed sets', () => {
   assert.deepEqual(PIECE_SKINS.map((x) => x.id), expected);
+  for (const skin of PIECE_SKINS) {
+    assert.ok(skin.author);
+    assert.ok(skin.license && !/NC|freeware|personal/i.test(skin.license));
+  }
   assert.equal(normalizePieceSkin('ivory'), 'classic', 'removed AI skin falls back safely');
   assert.equal(pieceFolder('classic'), '');
   assert.equal(pieceFolder('chessnut'), 'chessnut/');
