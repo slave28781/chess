@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { Chess } from '../app/js/chess.js';
 import {
   winPercent, winFor, moveAccuracy, formatScore, toWhitePov, mateFor,
-  classifyGame, findSacrifice, terminalEval, extractPuzzles, uciLineToSan,
+  classifyGame, findSacrifice, terminalEval, extractPuzzles, uciLineToSan, reviewSearchOptions,
 } from '../app/js/review.js';
-import { moveComment, lineGain, findFork, whatMove, evalWords, gameSummary, materialWord } from '../app/js/comments.js';
+import { moveComment, moveVisuals, lineGain, findFork, whatMove, evalWords, gameSummary, materialWord } from '../app/js/comments.js';
 import { openingInfo, OPENING_LINES } from '../app/js/openings.js';
 import { sanToRu } from '../app/js/notation.js';
 
@@ -21,6 +21,12 @@ const ev = (bestMove, cp, extra = []) => ({
   bestMove,
   score: typeof cp === 'object' ? cp : { cp },
   lines: [{ move: bestMove, score: typeof cp === 'object' ? cp : { cp }, pv: [bestMove] }, ...extra],
+});
+
+test('подсказка и пост-анализ используют один профиль Stockfish', () => {
+  assert.deepEqual(reviewSearchOptions(16), { depth: 16, movetime: 1400, multipv: 2 });
+  assert.deepEqual(reviewSearchOptions(20), { depth: 20, movetime: 2500, multipv: 2 });
+  assert.deepEqual(reviewSearchOptions(12, { multipv: 1 }), { depth: 12, movetime: 700, multipv: 1 });
 });
 
 test('шанс на победу: формула lichess, мат, симметрия', () => {
@@ -101,6 +107,16 @@ test('жертва: ловушка Легаля — бриллиантовый �
   bad[8] = ev('d2d3', 20);
   bad.push(ev('g4d1', -300));
   assert.equal(classifyGame(g, bad).moves[8].cls, 'blunder');
+});
+
+test('связанная фигура не превращает ход в ложную жертву', () => {
+  // После Qe6 конь g7 псевдо-атакует ферзя, но связан ладьёй g6 с королём g8.
+  // Nxe6 нелегален, поэтому ферзь фактически не отдан.
+  const fen = '6k1/6n1/6R1/5Q2/8/8/8/6K1 w - - 0 1';
+  const g = new Chess(fen);
+  assert.ok(g.move('f5e6'));
+  assert.equal(g.moves().some((m) => m.from === 'g7' && m.to === 'e6'), false);
+  assert.equal(findSacrifice(fen, 'f5e6'), null);
 });
 
 test('обычное взятие — не жертва; размен с выгодой — не жертва', () => {
@@ -208,4 +224,31 @@ test('итоги партии: точность, ошибки, перелом', 
   assert.match(lines[1], /^Вы: точность \d+\.\d%, без ошибок\.$/);
   assert.match(lines[2], /^Конь: точность \d+\.\d%, 1 зевок\.$/);
   assert.equal(lines[3], 'Перелом: 3… Nf6?? — после него у белых форсированный мат.');
+});
+
+
+test('визуальный тренер: центральный ход показывает только контролируемые поля', () => {
+  const g = gameOf(['e4']);
+  const r = classifyGame(g, [ev('e2e4', 25), ev('e7e5', 25)]).moves[0];
+  const arrows = moveVisuals(r);
+  assert.equal(arrows.length, 2);
+  assert.deepEqual(arrows.map((a) => [a.from, a.to, a.kind]), [
+    ['e4', 'd5', 'control'],
+    ['e4', 'f5', 'control'],
+  ]);
+});
+
+test('визуальный тренер: ошибка показывает лучший ход и ответ соперника без лишних стрелок', () => {
+  const g = gameOf(['Qh4'], 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/3P1N2/PPP2PPP/RNBQKB1R b KQkq - 0 3');
+  const evals = [
+    ev('g8f6', 20),
+    { bestMove: 'f3h4', score: { cp: 900 }, lines: [{ move: 'f3h4', score: { cp: 900 }, pv: ['f3h4'] }] },
+  ];
+  const r = classifyGame(g, evals).moves[0];
+  const arrows = moveVisuals(r);
+  assert.deepEqual(arrows.map((a) => [a.from, a.to, a.kind]), [
+    ['g8', 'f6', 'best'],
+    ['f3', 'h4', 'reply'],
+  ]);
+  assert.ok(arrows.length <= 2, 'ошибка не захламляет доску');
 });

@@ -2,13 +2,14 @@
 import { Chess, START_FEN } from '../chess.js';
 import { Board } from '../board.js';
 import { parsePgn, writePgn } from '../pgn.js';
-import { reviewGame, classifyGame, extractPuzzles, toWhitePov, formatScore, winPercent, CLASSES, CLASS_ORDER, CLASS_NAG, uciLineToSan, terminalEval } from '../review.js';
-import { moveComment, gameSummary } from '../comments.js';
+import { reviewGame, classifyGame, extractPuzzles, toWhitePov, formatScore, winPercent, CLASSES, CLASS_ORDER, CLASS_NAG, uciLineToSan, terminalEval, REVIEW_DEPTHS as DEPTHS, REVIEW_TIME_MS } from '../review.js';
+import { moveComment, moveVisuals, gameSummary } from '../comments.js';
 import { classIconSvg } from '../icons.js';
 import { settings, games, puzzles, uid, profile as profileStore } from '../store.js';
 import { applyReview } from '../progress.js';
 import { animationMs } from '../timecontrol.js';
 import { playSound, soundForMove } from '../sound.js';
+import { normalizeLichessImport, normalizeChessComImport, scoreLabel, importFavoriteKey, toggleImportFavorite } from '../import-games.js';
 import {
   h, icon, fmt, toast, openSheet, segmented, getEngine, EvalBar, evalGraph, clsIcon, resultText, pgnDate, confirmSheet, celebrate,
 } from '../ui.js';
@@ -26,7 +27,10 @@ const EXAMPLE = `[Event "Opera Game"]
 
 const FEN_RE = /^\s*[rnbqkpRNBQKP1-8]+(\/[rnbqkpRNBQKP1-8]+){7}\s+[wb]\b/;
 const NOTABLE = new Set(['brilliant', 'great', 'inaccuracy', 'mistake', 'miss', 'blunder']);
-const DEPTHS = { fast: 12, normal: 14, deep: 18 };
+function liveDepth(chess) {
+  const moves = chess.movesCount();
+  return chess.inCheck() || moves <= 12 ? 22 : moves >= 32 ? 16 : 20;
+}
 
 export function mountAnalysis(root, { go, params = {} }) {
   let record = null;        // { id, headers, startFen, moves, result, myColor, review?, notes, source }
@@ -41,6 +45,7 @@ export function mountAnalysis(root, { go, params = {} }) {
   let shownPly = null;
   let highlightUntil = 0;
   let moveEvalToken = 0, evaluatingMove = false;
+  let bestLineToken = 0, bestLineTimer = null;
 
   const board = new Board(h('div'), { onMove: (m, o) => boardMove(m, o) });
   const evalBar = new EvalBar();
@@ -76,9 +81,12 @@ export function mountAnalysis(root, { go, params = {} }) {
     const turn = c.turn();
     let raf = 0;
     try {
+      const cfg = settings.get();
       await engine.analyse(live.fen, {
-        depth: 22,
-        multipv: 3,
+        depth: liveDepth(c),
+        movetime: 4000,
+        multipv: Math.max(1, Math.min(5, Number(cfg.analysisLines) || 3)),
+        shouldSkip: () => my !== live.token || destroyed || !needsLive(),
         onInfo: (lines) => {
           if (my !== live.token) return;
           live.lines = lines.map((l) => ({ ...l, score: toWhitePov(l.score, turn) }));
@@ -141,8 +149,17 @@ export function mountAnalysis(root, { go, params = {} }) {
     }
   }
 
+  function stopBestLine() {
+    bestLineToken++;
+    if (bestLineTimer !== null) {
+      clearTimeout(bestLineTimer);
+      bestLineTimer = null;
+    }
+  }
+
   // ---------- Навигация ----------
   function nav(where) {
+    stopBestLine();
     if (!record || Date.now() < highlightUntil) return;
     if (variation) {
       if (where === 'prev') { variation.idx--; if (variation.idx <= 0) { ply = variation.basePly; variation = null; } }
@@ -163,6 +180,7 @@ export function mountAnalysis(root, { go, params = {} }) {
 
   function goPly(p, { scrollToBoard = false } = {}) {
     if (Date.now() < highlightUntil) return;
+    stopBestLine();
     variation = null;
     ply = p;
     const c = chessAt();
@@ -175,16 +193,43 @@ export function mountAnalysis(root, { go, params = {} }) {
     }
   }
 
-  // Показать лучшую линию движка как вариант от позиции перед ходом.
+  // «Показать» не телепортирует фигуры: проигрываем лучший вариант плавно.
+  // До четырёх полуходов достаточно, чтобы увидеть идею, но не затянуть разбор.
   function showBestLine(r) {
+    if (Date.now() < highlightUntil) return;
+    stopBestLine();
     const ev = record.review.evals[r.ply];
     const pv = ev.lines[0] ? ev.lines[0].pv : [ev.bestMove];
     const c = new Chess(r.fenBefore);
     const moves = [];
-    for (const u of pv.slice(0, 8)) { const mv = c.move(u); if (!mv) break; moves.push({ san: mv.san, uci: mv.uci }); }
+    for (const u of pv.slice(0, 4)) {
+      const mv = c.move(u);
+      if (!mv) break;
+      moves.push({ san: mv.san, uci: mv.uci });
+    }
     if (!moves.length) return;
-    variation = { basePly: r.ply - 1, moves, idx: 1 };
-    render();
+
+    const token = ++bestLineToken;
+    variation = { basePly: r.ply - 1, moves, idx: 0 };
+    render({ animate: false });
+
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const delay = reduced ? 0 : 620;
+    const advance = () => {
+      if (destroyed || token !== bestLineToken || !variation) return;
+      if (variation.idx >= variation.moves.length) { bestLineTimer = null; return; }
+      variation.idx++;
+      const cNow = chessAt();
+      const last = cNow.history().at(-1);
+      if (last) playSound(soundForMove(last, cNow));
+      render({ animate: !reduced });
+      if (variation && variation.idx < variation.moves.length) {
+        bestLineTimer = setTimeout(advance, delay);
+      } else {
+        bestLineTimer = null;
+      }
+    };
+    bestLineTimer = setTimeout(advance, reduced ? 0 : 180);
   }
 
   // ---------- Разбор ----------
@@ -200,6 +245,7 @@ export function mountAnalysis(root, { go, params = {} }) {
       await engine.newGame();
       const res = await reviewGame(engine, { startFen: record.startFen, moves: record.moves }, {
         depth,
+        movetime: REVIEW_TIME_MS[depth] || 1400,
         onProgress: (d, t) => { if (reviewing) { reviewing.done = d; reviewing.total = t; updateProgress(); } },
         shouldStop: () => cancelled || destroyed,
       });
@@ -309,43 +355,138 @@ export function mountAnalysis(root, { go, params = {} }) {
   let els = {};
 
   function openLoadSheet() {
-    let myColor = settings.get().myColor || 'w';
+    const saved = settings.get();
+    let myColor = saved.myColor || 'w';
     const ta = h('textarea', { placeholder: 'Вставьте PGN партии (chess.com, lichess) или FEN позиции', 'aria-label': 'PGN или FEN', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off' });
-    const username = h('input', { placeholder: 'Ник на сайте', 'aria-label': 'Ник игрока', autocomplete: 'off' });
-    const source = h('select', { 'aria-label': 'Шахматный сайт' }, h('option', { value: 'lichess' }, 'Lichess'), h('option', { value: 'chesscom' }, 'Chess.com'));
-    const results = h('div', { class: 'stack' });
+    const username = h('input', { value: saved.importUsername || '', placeholder: 'Ник на сайте', 'aria-label': 'Ник игрока', autocomplete: 'off' });
+    const source = h('select', { 'aria-label': 'Шахматный сайт' },
+      h('option', { value: 'lichess' }, 'Lichess'),
+      h('option', { value: 'chesscom' }, 'Chess.com'));
+    source.value = saved.importSource === 'chesscom' ? 'chesscom' : 'lichess';
+
+    const favoriteBtn = h('button', { class: 'btn btn-sm import-favorite-toggle', 'aria-label': 'Добавить ник в избранное' }, '☆');
+    const favorites = h('div', { class: 'import-favorites' });
+    const results = h('div', { class: 'import-results' });
     let sheetClose;
+
+    const currentFavorite = () => ({ source: source.value, name: username.value.trim() });
+    const isFavorite = () => {
+      const key = importFavoriteKey(currentFavorite());
+      return (settings.get().importFavorites || []).some((x) => importFavoriteKey(x) === key);
+    };
+    const syncFavoriteButton = () => {
+      const active = !!username.value.trim() && isFavorite();
+      favoriteBtn.textContent = active ? '★' : '☆';
+      favoriteBtn.classList.toggle('on', active);
+      favoriteBtn.setAttribute('aria-label', active ? 'Убрать ник из избранного' : 'Добавить ник в избранное');
+    };
+    const sourceName = (id) => id === 'chesscom' ? 'Chess.com' : 'Lichess';
+
+    function renderFavorites() {
+      favorites.replaceChildren();
+      const list = settings.get().importFavorites || [];
+      if (!list.length) return;
+      favorites.append(h('span', { class: 'muted small' }, 'Избранное'));
+      for (const fav of list) {
+        favorites.append(h('button', {
+          class: 'import-favorite-chip',
+          onclick: () => {
+            source.value = fav.source;
+            username.value = fav.name;
+            settings.set({ importSource: fav.source, importUsername: fav.name });
+            syncFavoriteButton();
+            loadGames();
+          },
+        }, h('span', {}, '★'), `${sourceName(fav.source)} · ${fav.name}`));
+      }
+    }
+
+    favoriteBtn.onclick = () => {
+      const item = currentFavorite();
+      if (!item.name) { toast('Сначала введите ник'); return; }
+      const list = toggleImportFavorite(settings.get().importFavorites, item);
+      settings.set({ importFavorites: list, importSource: item.source, importUsername: item.name });
+      renderFavorites();
+      syncFavoriteButton();
+    };
+    username.addEventListener('input', syncFavoriteButton);
+    source.addEventListener('change', () => {
+      settings.set({ importSource: source.value, importUsername: username.value.trim() });
+      syncFavoriteButton();
+    });
+
+    function gameButton(game) {
+      const whiteMine = game.myColor === 'w';
+      const blackMine = game.myColor === 'b';
+      const rating = (v) => v ? String(v) : '—';
+      return h('button', {
+        class: 'import-game-card',
+        onclick: () => {
+          const color = game.myColor || myColor;
+          if (game.myColor) {
+            myColor = game.myColor;
+            settings.set({ myColor: game.myColor });
+          }
+          sheetClose();
+          submitText(game.pgn, color);
+        },
+      },
+      h('div', { class: 'import-game-match' },
+        h('span', { class: 'import-player' + (whiteMine ? ' mine' : '') },
+          h('b', {}, '⚪ ', game.white), whiteMine ? h('em', {}, 'вы') : null, h('small', {}, rating(game.whiteRating))),
+        h('span', { class: 'import-vs' }, 'VS'),
+        h('span', { class: 'import-player right' + (blackMine ? ' mine' : '') },
+          h('b', {}, '⚫ ', game.black), blackMine ? h('em', {}, 'вы') : null, h('small', {}, rating(game.blackRating))),
+        h('strong', { class: 'import-score' }, scoreLabel(game.result))));
+    }
+
     async function loadGames() {
       const name = username.value.trim();
-      if (!/^[a-zA-Z0-9_-]{2,30}$/.test(name)) { toast('Проверьте ник игрока'); return; }
-      results.replaceChildren(h('p', {}, 'Загрузка партий…'));
+      if (!/^[a-zA-Z0-9_.-]{2,30}$/.test(name)) { toast('Проверьте ник игрока'); return; }
+      results.replaceChildren(h('p', { class: 'muted' }, 'Загрузка партий…'));
       try {
         let list;
         if (source.value === 'lichess') {
           const response = await fetch(`https://lichess.org/api/games/user/${encodeURIComponent(name)}?max=20&pgnInJson=true`, { headers: { Accept: 'application/x-ndjson' } });
           if (!response.ok) throw new Error(`Ошибка сервиса: ${response.status}`);
-          list = (await response.text()).trim().split('\n').filter(Boolean).map((line) => { const g = JSON.parse(line); return { pgn: g.pgn, label: `${g.players?.white?.user?.name || 'Белые'} — ${g.players?.black?.user?.name || 'Чёрные'}` }; });
+          list = (await response.text()).trim().split('\n').filter(Boolean)
+            .map((line) => normalizeLichessImport(JSON.parse(line), name));
         } else {
           const response = await fetch(`https://api.chess.com/pub/player/${encodeURIComponent(name)}/games/archives`);
           if (!response.ok) throw new Error(`Ошибка сервиса: ${response.status}`);
           const archives = (await response.json()).archives || [];
           if (!archives.length) { results.replaceChildren(h('p', {}, 'Партий не найдено')); return; }
-          const gamesResponse = await fetch(archives[archives.length - 1]);
-          if (!gamesResponse.ok) throw new Error(`Ошибка сервиса: ${gamesResponse.status}`);
-          list = ((await gamesResponse.json()).games || []).slice(-20).reverse().map((g) => ({ pgn: g.pgn, label: `${g.white?.username || 'Белые'} — ${g.black?.username || 'Чёрные'}` }));
+          // Последние 20 партий могут лежать на границе месяцев — забираем
+          // архивы с конца по одному, пока не наберём достаточно.
+          list = [];
+          for (let i = archives.length - 1; i >= 0 && list.length < 20 && i >= archives.length - 3; i--) {
+            const gamesResponse = await fetch(archives[i]);
+            if (!gamesResponse.ok) throw new Error(`Ошибка сервиса: ${gamesResponse.status}`);
+            list.push(...((await gamesResponse.json()).games || []).map((g) => normalizeChessComImport(g, name)));
+          }
         }
+
+        list = list.filter((g) => g.pgn).sort((a, b) => b.createdAt - a.createdAt).slice(0, 20);
+        settings.set({ importSource: source.value, importUsername: name });
+        syncFavoriteButton();
         results.replaceChildren();
-        for (const game of list.filter((g) => g.pgn)) results.append(h('button', { class: 'btn btn-block', onclick: () => { sheetClose(); submitText(game.pgn, myColor); } }, game.label));
-        if (!results.childNodes.length) results.append(h('p', {}, 'Партий не найдено'));
-      } catch (e) { results.replaceChildren(h('p', {}, `Не удалось загрузить партии: ${e.message}`)); }
+        for (const game of list) results.append(gameButton(game));
+        if (!list.length) results.append(h('p', {}, 'Партий не найдено'));
+      } catch (e) {
+        results.replaceChildren(h('p', {}, `Не удалось загрузить партии: ${e.message}`));
+      }
     }
+
+    renderFavorites();
+    syncFavoriteButton();
     openSheet((sheet, close) => { sheetClose = close; sheet.append(
       h('div', { class: 'stack' },
         h('h2', {}, 'Разбор партии'),
         h('p', { style: { margin: 0 } }, 'Stockfish 18 оценит каждый ход: от 💎 бриллиантовых до ?? зевков, посчитает точность и объяснит ошибки.'),
         ta,
-        h('div', { class: 'label' }, 'Импорт по нику (последние партии)'),
-        h('div', { class: 'row' }, source, username),
+        h('div', { class: 'label' }, 'Импорт по нику · последние 20 партий'),
+        h('div', { class: 'import-player-search' }, source, username, favoriteBtn),
+        favorites,
         h('button', { class: 'btn btn-block', onclick: loadGames }, 'Найти партии'),
         results,
         h('div', { class: 'row' },
@@ -366,18 +507,34 @@ export function mountAnalysis(root, { go, params = {} }) {
     const f = fmt();
     const c = chessAt();
     const keepY = window.scrollY;
+    const oldBoardRect = board.root.isConnected ? board.root.getBoundingClientRect() : null;
+    const anchorBoard = !!oldBoardRect && oldBoardRect.bottom > 0 && oldBoardRect.top < window.innerHeight;
+    if (document.activeElement && root.contains(document.activeElement)) document.activeElement.blur();
     root.innerHTML = '';
 
-    // Шапка с игроками
-    root.append(playersHead());
+    // В разборе не тратим высоту на отдельную карточку точности игроков:
+    // преимущество всегда видно по вертикальному eval-bar слева от доски.
+    // В свободном анализе оставляем только компактные управляющие кнопки.
+    if (record.source === 'free') root.append(playersHead());
 
-    // Доска
+    // Текущий разобранный ход. Карточка находится над доской в обычном потоке
+    // и не ездит за пользователем при прокрутке.
+    const r = variation ? variation.moves[variation.idx - 1]?.evaluation
+      : (data && ply >= 0 ? data.moves[ply]
+        : record.source === 'free' && ply >= 0 ? record.moves[ply]?.evaluation : null);
+    if (data && !variation && r) root.append(moveCard(r, { coach: true }));
+
+    // Доска. Сначала возвращаем прежний DOM доски в документ, а уже потом
+    // меняем позицию: так CSS transition действительно видит старое и новое положение фигур.
     const selectedAnimation = animationMs(settings.get().animation);
-    board.setAnimation(selectedAnimation ? Math.max(100, Math.min(selectedAnimation, 180)) : 0);
+    board.setAnimation(selectedAnimation ? Math.max(240, Math.min(selectedAnimation, 360)) : 0);
+    board.setCoords(settings.get().coords);
+    const boardWrap = h('div', { class: 'board-wrap' }, evalBar.el, board.root);
+    root.append(boardWrap);
+    if (animate && selectedAnimation) void board.root.offsetWidth;
     board.setPosition(c, { lastMove: lastMoveOf(c), animate });
     board.setInteractive(reviewing ? null : 'both');
-    board.setCoords(settings.get().coords);
-    const r = variation ? variation.moves[variation.idx - 1]?.evaluation : (data && ply >= 0 ? data.moves[ply] : record.source === 'free' && ply >= 0 ? record.moves[ply]?.evaluation : null);
+
     const badge = r ? { square: r.uci.slice(2, 4), html: classIconSvg(r.cls), title: CLASSES[r.cls].label } : null;
     const fx = ++fxToken;
     const moveKey = variation ? variation.moves[variation.idx - 1] : record.moves[ply];
@@ -393,12 +550,9 @@ export function mountAnalysis(root, { go, params = {} }) {
     } else {
       board.setBadge(badge);
     }
-    const arrows = [];
-    if (r && r.bestMove && !['best', 'brilliant', 'great', 'book', 'forced', 'excellent'].includes(r.cls)) {
-      arrows.push({ from: r.bestMove.slice(0, 2), to: r.bestMove.slice(2, 4), color: '#81b64c', opacity: 0.9 });
-    }
-    board.setArrows(arrows);
-    root.append(h('div', { class: 'board-wrap' }, evalBar.el, board.root));
+    // Не захламляем поле: визуальный тренер возвращает максимум 2–3
+    // действительно полезные стрелки для текущего хода.
+    board.setArrows(r ? moveVisuals(r) : []);
 
     // Вариант
     if (variation) {
@@ -427,22 +581,33 @@ export function mountAnalysis(root, { go, params = {} }) {
 
     if (record.moves.length && !variation) root.append(movesStrip());
 
-    // Карточка хода / движка
-    els.engineLine = null;
-    if (reviewing) root.append(progressCard());
-    else if (data && !variation) root.append(moveCard(r));
-    else root.append(liveCard());
-
-    if (!data && !reviewing && record.moves.length) root.append(reviewStartCard());
-
+    // Сразу после компактной ленты ходов — график преимущества по партии.
     if (data && !reviewing) {
       root.append(evalGraph(record.review.evals, data.moves, variation ? -2 : ply, (p) => goPly(p)));
     }
-    if (record.moves.length) root.append(moveListCard());
+
+    // Вторичные детали ниже графика, чтобы основной экран оставался компактным.
+    els.engineLine = null;
+    if (reviewing) root.append(progressCard());
+    else if (data && !variation) {
+      if (!r) root.append(moveCard(null));
+      else root.append(noteCard(r));
+    } else root.append(liveCard());
+
+    if (!data && !reviewing && record.moves.length) root.append(reviewStartCard());
+
+    // Большая таблица всех ходов убрана: для навигации достаточно горизонтальной ленты.
     if (data && !reviewing) root.append(countsCard());
     root.append(actionsCard());
 
-    window.scrollTo(0, keepY);
+    // Карточка объяснения меняет высоту от хода к ходу. Пока доска видна,
+    // держим её на том же месте экрана, а не сохраняем голый scrollY.
+    if (!root.classList.contains('desktop-layout') && anchorBoard && board.root.isConnected) {
+      const shift = board.root.getBoundingClientRect().top - oldBoardRect.top;
+      if (Math.abs(shift) > 0.5) window.scrollBy(0, shift);
+    } else if (!root.classList.contains('desktop-layout')) {
+      window.scrollTo(0, keepY);
+    }
     const curChip = root.querySelector('.mchip.cur');
     if (curChip) curChip.parentElement.scrollLeft = curChip.offsetLeft - curChip.parentElement.clientWidth / 2 + curChip.clientWidth / 2;
 
@@ -483,9 +648,9 @@ export function mountAnalysis(root, { go, params = {} }) {
     return (c.turn() === 'w' ? `${n}. ` : `${n}… `) + fmt()(record.moves[p].san);
   }
 
-  function moveCard(r) {
+  function moveCard(r, { coach = false } = {}) {
     const f = fmt();
-    const card = h('div', { class: 'move-card' });
+    const card = h('div', { class: 'move-card' + (coach ? ' analysis-coach-card' : '') });
     if (!r) {
       const hd = record.headers || {};
       const lines = gameSummary(data, { w: hd.White, b: hd.Black }, f);
@@ -507,6 +672,19 @@ export function mountAnalysis(root, { go, params = {} }) {
         h('button', { class: 'chip', onclick: () => showBestLine(r) }, f(r.bestSan)),
         h('button', { class: 'btn btn-sm btn-ghost', style: { minHeight: '32px', padding: '0 8px' }, onclick: () => showBestLine(r) }, icon('eye'), 'Показать')));
     }
+    const visuals = moveVisuals(r);
+    if (coach && visuals.length) {
+      const bad = visuals.some((a) => a.kind === 'best' || a.kind === 'reply');
+      card.append(h('div', { class: 'analysis-coach-legend' },
+        bad
+          ? h('span', {}, h('i', { class: 'coach-dot best' }), 'лучший ход', h('i', { class: 'coach-dot reply' }), 'ответ соперника')
+          : h('span', {}, h('i', { class: 'coach-dot idea' }), 'что контролирует / атакует ход')));
+    }
+    return card;
+  }
+
+  function noteCard(r) {
+    const details = h('details', { class: 'analysis-note-card' });
     const note = h('textarea', { class: 'note', placeholder: 'Ваша заметка к этому ходу…', 'aria-label': 'Заметка к ходу' }, (record.notes && record.notes[r.ply]) || '');
     note.addEventListener('input', () => {
       record.notes = record.notes || {};
@@ -514,8 +692,8 @@ export function mountAnalysis(root, { go, params = {} }) {
       clearTimeout(noteTimer);
       noteTimer = setTimeout(() => { if (record.id && record.source !== 'free') games.save(record); }, 400);
     });
-    card.append(note);
-    return card;
+    details.append(h('summary', {}, 'Заметка к ходу'), note);
+    return details;
   }
 
   function liveCard() {
@@ -524,7 +702,12 @@ export function mountAnalysis(root, { go, params = {} }) {
       h('div', { class: 'grow' }, h('div', { class: 'mc-title' }, 'Stockfish 18'), h('div', { class: 'mc-move', 'data-live': 'depth' }, 'анализ…')),
       h('div', { class: 'mc-eval', 'data-live': 'eval' }, '…'));
     els.engineLine = h('div', { class: 'engine-lines', 'data-live': 'line' }, '');
-    card.append(head, els.engineLine);
+    const lineSelector = segmented([['1', '1'], ['2', '2'], ['3', '3'], ['5', '5']],
+      String(settings.get().analysisLines || 3), (value) => {
+        settings.set({ analysisLines: Number(value) });
+        startLive();
+      });
+    card.append(head, h('div', { class: 'muted small' }, 'Линии анализа'), lineSelector, els.engineLine);
     return card;
   }
 
@@ -550,7 +733,7 @@ export function mountAnalysis(root, { go, params = {} }) {
     const f = fmt();
     const start = new Chess(live.fen);
     els.engineLine.innerHTML = '';
-    for (const ln of live.lines.slice(0, 3)) {
+    for (const ln of live.lines.slice(0, Math.max(1, Math.min(5, Number(settings.get().analysisLines) || 3)))) {
       if (!ln || !ln.pv.length) continue;
       let num = start.moveNumber(), white = start.turn() === 'w';
       const sans = uciLineToSan(live.fen, ln.pv, 8).map((s, i) => {
@@ -586,7 +769,7 @@ export function mountAnalysis(root, { go, params = {} }) {
       h('div', { class: 'row' }, h('div', { class: 'grow' }, h('div', { style: { fontWeight: 750, fontSize: '17px' } }, 'Stockfish разбирает партию…'), els.progressText),
         h('button', { class: 'btn btn-sm', onclick: () => reviewing && reviewing.cancel() }, 'Стоп')),
       h('div', { class: 'progress' }, bar),
-      h('div', { class: 'muted small' }, 'На телефоне это занимает 1–3 минуты. Можно листать ходы, пока идёт разбор.'));
+      h('div', { class: 'muted small' }, 'Время зависит от телефона и числа ходов. Для каждой позиции действует ограничение по времени.'));
   }
 
   function updateProgress() {
@@ -666,7 +849,7 @@ export function mountAnalysis(root, { go, params = {} }) {
       const mine = record.myColor ? extractPuzzles(data, record.myColor).length : 0;
       card.append(h('button', { class: 'btn btn-block', onclick: sharePgn }, icon('share'), 'PGN с комментариями'));
       if (mine) card.append(h('button', { class: 'btn btn-block', onclick: () => go('puzzles') }, icon('puzzles'), `Задачи из ваших ошибок: ${mine}`));
-      card.append(h('button', { class: 'btn btn-block btn-ghost', onclick: () => runReview(18) }, 'Разобрать глубже (дольше)'));
+      card.append(h('button', { class: 'btn btn-block btn-ghost', onclick: () => runReview(20) }, 'Разобрать глубже (дольше)'));
     } else if (record.moves.length && record.source !== 'free') {
       card.append(h('button', { class: 'btn btn-block', onclick: sharePgn }, icon('share'), 'Скопировать PGN'));
     }
@@ -710,6 +893,7 @@ export function mountAnalysis(root, { go, params = {} }) {
       window.removeEventListener('keydown', onKey);
       if (reviewing) reviewing.cancel();
       moveEvalToken++;
+      stopBestLine();
       stopLive();
     },
     refresh() { render({ animate: false }); },

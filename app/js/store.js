@@ -13,12 +13,17 @@ const KEYS = {
 export const DEFAULT_SETTINGS = {
   notation: 'en',
   theme: 'green',
+  pieceSkin: 'classic',
   sound: true,
   coords: true,
-  depth: 14,
+  depth: 16,
+  analysisLines: 3,
   level: 2,
   playColor: 'w',
   myColor: 'w',
+  importSource: 'lichess',
+  importUsername: '',
+  importFavorites: [],
   animation: 'auto', // auto | slow | normal | fast | off
   timeControl: '5+0',
   rated: true,

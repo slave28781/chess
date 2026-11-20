@@ -4,6 +4,18 @@ import { Chess, PIECE_VALUES } from './chess.js';
 import { openingInfo } from './openings.js';
 
 // Пороги потери шансов на победу (в процентных пунктах) для каждой оценки хода.
+export const REVIEW_DEPTHS = { fast: 12, normal: 16, deep: 20 };
+export const REVIEW_TIME_MS = { 12: 700, 16: 1400, 20: 2500 };
+
+export function reviewSearchOptions(depth = 16, { multipv = 2, movetime } = {}) {
+  const d = Number(depth) || 16;
+  return {
+    depth: d,
+    movetime: movetime ?? REVIEW_TIME_MS[d] ?? 1400,
+    multipv,
+  };
+}
+
 export const THRESHOLDS = { excellent: 2, good: 5, inaccuracy: 10, mistake: 20 };
 
 export const CLASSES = {
@@ -87,9 +99,15 @@ export function findSacrifice(fenBefore, uci) {
   if (!mv) return null;
   const took = mv.captured ? PIECE_VALUES[mv.captured] : 0;
   let best = null;
+  const legalCaptures = new Set(
+    g.moves().filter((m) => m.captured).map((m) => m.to)
+  );
   for (const p of g.threatenedPieces(mover)) {
     if (PIECE_VALUES[p.type] < 3) continue;
     if (p.square !== mv.to && hangingBefore.has(p.square)) continue;
+    // SEE ниже не учитывает связки, поэтому сначала требуем хотя бы одно
+    // реально легальное взятие этой фигуры в текущей позиции.
+    if (!legalCaptures.has(p.square)) continue;
     const net = p.gain - took;
     if (net >= 2 && (!best || net > best.net)) best = { square: p.square, type: p.type, net };
   }
@@ -218,7 +236,7 @@ export function classifyGame(game, evals) {
  * Полный разбор с движком. engine.analyse(fen, { depth, multipv }) → { bestMove, lines: [{ score (от ходящего), pv }] }.
  * onProgress(done, total); shouldStop() → true прерывает разбор.
  */
-export async function reviewGame(engine, game, { depth = 14, onProgress, shouldStop } = {}) {
+export async function reviewGame(engine, game, { depth = 14, movetime, onProgress, shouldStop } = {}) {
   const pos = new Chess(game.startFen);
   const fens = [pos.fen()];
   for (const m of game.moves) { pos.move(m.uci || m.san); fens.push(pos.fen()); }
@@ -229,7 +247,7 @@ export async function reviewGame(engine, game, { depth = 14, onProgress, shouldS
     if (term) { evals.push(term); }
     else {
       const turn = new Chess(fens[i]).turn();
-      const res = await engine.analyse(fens[i], { depth, multipv: 2 });
+      const res = await engine.analyse(fens[i], reviewSearchOptions(depth, { movetime, multipv: 2 }));
       const lines = res.lines.map((l) => ({ move: l.pv[0], score: toWhitePov(l.score, turn), pv: l.pv.slice(0, 10) }));
       evals.push({ bestMove: res.bestMove, score: lines[0] ? lines[0].score : { cp: 0 }, lines, depth });
     }
